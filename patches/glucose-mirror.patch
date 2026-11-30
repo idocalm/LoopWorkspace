@@ -1,0 +1,475 @@
+diff --git a/NightscoutService/NightscoutServiceKit/NightscoutService.swift b/NightscoutService/NightscoutServiceKit/NightscoutService.swift
+index 4626630..a828f88 100644
+--- a/NightscoutService/NightscoutServiceKit/NightscoutService.swift
++++ b/NightscoutService/NightscoutServiceKit/NightscoutService.swift
+@@ -89,6 +89,7 @@ public final class NightscoutService: Service {
+         self.commandSourceV1.delegate = self
+         
+         restoreCredentials()
++        restoreGlucoseMirror()
+     }
+ 
+     public var rawState: RawStateValue {
+@@ -130,6 +131,7 @@ public final class NightscoutService: Service {
+ 
+     public func completeDelete() {
+         clearCredentials()
++        setGlucoseMirror(nil)
+         stateDelegate?.pluginWantsDeletion(self)
+     }
+ 
+@@ -164,6 +166,8 @@ extension NightscoutService: RemoteDataService {
+ 
+         let deletions = deleted.map { $0.syncIdentifier.uuidString }
+ 
++        glucoseMirror?.deleteTreatments(ids: deletions, thenPost: updates.map { $0.dictionaryRepresentation })
++
+         uploader.deleteTreatmentsById(deletions, completionHandler: { (error) in
+             if let error = error {
+                 self.log.error("Overrides deletions failed to delete %{public}@: %{public}@", String(describing: deletions), String(describing: error))
+@@ -213,17 +217,23 @@ extension NightscoutService: RemoteDataService {
+                     }
+                 }
+                 self.stateDelegate?.pluginDidUpdateState(self)
++                self.glucoseMirror?.postTreatments(created.compactMap { $0.carbCorrectionNightscoutTreatment()?.dictionaryRepresentation }, ids: createdObjectIds)
+                 
+                 uploader.updateCarbData(updated, usingObjectIdCache: self.objectIdCache) { result in
+                     switch result {
+                     case .failure(let error):
+                         completion(.failure(error))
+                     case .success(let updatedUploaded):
++                        self.glucoseMirror?.putTreatments(updated.compactMap { carb in
++                            carb.syncIdentifier.flatMap { self.objectIdCache.findObjectIdBySyncIdentifier($0) }.flatMap { carb.carbCorrectionNightscoutTreatment(withObjectId: $0)?.dictionaryRepresentation }
++                        })
++                        let deletedObjectIds = deleted.compactMap { $0.syncIdentifier.flatMap { self.objectIdCache.findObjectIdBySyncIdentifier($0) } }
+                         uploader.deleteCarbData(deleted, usingObjectIdCache: self.objectIdCache) { result in
+                             switch result {
+                             case .failure(let error):
+                                 completion(.failure(error))
+                             case .success(let deletedUploaded):
++                                self.glucoseMirror?.deleteTreatments(ids: deletedObjectIds)
+                                 self.objectIdCache.purge(before: Date().addingTimeInterval(-self.objectIdCacheKeepTime))
+                                 self.stateDelegate?.pluginDidUpdateState(self)
+                                 completion(.success(createdUploaded || updatedUploaded || deletedUploaded))
+@@ -256,12 +266,17 @@ extension NightscoutService: RemoteDataService {
+                     }
+                 }
+                 self.stateDelegate?.pluginDidUpdateState(self)
++                let doseSource = "loop://\(UIDevice.current.name)"
++                self.glucoseMirror?.postTreatments(created.compactMap { $0.treatment(enteredBy: doseSource, withObjectId: nil)?.dictionaryRepresentation }, ids: createdObjectIds)
+ 
+-                uploader.deleteDoses(deleted.filter { !$0.isMutable }, usingObjectIdCache: self.objectIdCache) { result in
++                let finalDeleted = deleted.filter { !$0.isMutable }
++                let deletedObjectIds = finalDeleted.compactMap { $0.syncIdentifier.flatMap { self.objectIdCache.findObjectIdBySyncIdentifier($0) } }
++                uploader.deleteDoses(finalDeleted, usingObjectIdCache: self.objectIdCache) { result in
+                     switch result {
+                     case .failure(let error):
+                         completion(.failure(error))
+                     case .success(let deletedUploaded):
++                        self.glucoseMirror?.deleteTreatments(ids: deletedObjectIds)
+                         self.objectIdCache.purge(before: Date().addingTimeInterval(-self.objectIdCacheKeepTime))
+                         self.stateDelegate?.pluginDidUpdateState(self)
+                         completion(.success(createdUploaded || deletedUploaded))
+@@ -301,6 +316,8 @@ extension NightscoutService: RemoteDataService {
+             return
+         }
+ 
++        glucoseMirror?.post("/api/v1/devicestatus", statuses.map { $0.dictionaryRepresentation })
++
+         uploader.uploadDeviceStatuses(statuses) { result in
+             switch result {
+             case .success:
+@@ -320,6 +337,8 @@ extension NightscoutService: RemoteDataService {
+             return
+         }
+ 
++        glucoseMirror?.post("/api/v1/entries", stored.map { $0.glucoseEntry.dictionaryRepresentation })
++
+         uploader.uploadGlucoseSamples(stored, completion: completion)
+     }
+ 
+@@ -342,6 +361,8 @@ extension NightscoutService: RemoteDataService {
+             return event.treatment(source: source)
+         }
+ 
++        glucoseMirror?.post("/api/v1/treatments", treatments.map { $0.dictionaryRepresentation })
++
+         uploader.upload(treatments) { (result) in
+             switch result {
+             case .failure(let error):
+@@ -364,7 +385,10 @@ extension NightscoutService: RemoteDataService {
+             return
+         }
+ 
+-        uploader.uploadProfiles(stored.compactMap { $0.profileSet }, completion: completion)
++        let profileSets = stored.compactMap { $0.profileSet }
++        glucoseMirror?.post("/api/v1/profile", profileSets.map { $0.dictionaryRepresentation })
++
++        uploader.uploadProfiles(profileSets, completion: completion)
+     }
+     
+     public func fetchStoredTherapySettings(completion: @escaping (Result<(TherapySettings,Date), Error>) -> Void) {
+@@ -394,6 +418,9 @@ extension NightscoutService: RemoteDataService {
+             return
+         }
+ 
++        let cgmSource = "loop://\(UIDevice.current.name)"
++        glucoseMirror?.post("/api/v1/treatments", stored.compactMap { $0.treatment(enteredBy: cgmSource)?.dictionaryRepresentation })
++
+         uploader.uploadCgmEvents(stored, completion: completion)
+     }
+ 
+@@ -507,6 +534,8 @@ extension NightscoutService: RemoteCommandSourceV1Delegate {
+             eventType: .note
+         )
+         
++        glucoseMirror?.post("/api/v1/treatments", [treatment.dictionaryRepresentation])
++
+         return try await withCheckedThrowingContinuation { continuation in
+             uploader.upload([treatment], completionHandler: { result in
+                 switch result {
+@@ -543,3 +572,187 @@ extension KeychainManager {
+ }
+ 
+ fileprivate let NightscoutAPIAccount = "NightscoutAPI"
++
++// MARK: - Glucose mirror (local patch)
++//
++// Sends a copy of every Nightscout upload to a second, Nightscout-compatible server ("Glucose").
++// Safety rules for this code:
++//  - Nightscout stays the main server. Mirror calls never change what is sent to Nightscout,
++//    never call Loop's upload completion handlers, and never throw.
++//  - Copies are sent only after the matching Nightscout call has succeeded (for records with ids),
++//    using the ids Nightscout returned, so both servers hold the same ids.
++//  - Bodies are checked with isValidJSONObject before serializing (JSONSerialization would otherwise
++//    raise an Objective-C exception), and run on a separate URLSession with short timeouts.
++
++import CryptoKit
++
++public struct GlucoseMirrorConfig: Equatable {
++    public let siteURL: URL
++    public let apiSecret: String
++
++    public init(siteURL: URL, apiSecret: String) {
++        self.siteURL = siteURL
++        self.apiSecret = apiSecret
++    }
++}
++
++public final class GlucoseMirror: @unchecked Sendable {
++    public let config: GlucoseMirrorConfig
++    private let secretHash: String
++    private let log = OSLog(category: "GlucoseMirror")
++
++    /// The last upload outcome, shown in settings. nil error means it worked.
++    public static let lastResult = Locked<(date: Date, error: String?)?>(nil)
++
++    private static let session: URLSession = {
++        let configuration = URLSessionConfiguration.ephemeral
++        configuration.timeoutIntervalForRequest = 20
++        configuration.timeoutIntervalForResource = 60
++        configuration.waitsForConnectivity = false
++        return URLSession(configuration: configuration)
++    }()
++
++    public init(config: GlucoseMirrorConfig) {
++        self.config = config
++        self.secretHash = Insecure.SHA1.hash(data: Data(config.apiSecret.utf8)).map { String(format: "%02x", $0) }.joined()
++    }
++
++    private func url(_ path: String) -> URL? {
++        guard var components = URLComponents(url: config.siteURL, resolvingAgainstBaseURL: false) else { return nil }
++        components.path = path
++        components.query = nil
++        return components.url
++    }
++
++    private func request(_ method: String, _ path: String, body: Data?) -> URLRequest? {
++        guard let url = url(path) else { return nil }
++        var request = URLRequest(url: url)
++        request.httpMethod = method
++        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
++        request.setValue("application/json", forHTTPHeaderField: "Accept")
++        request.setValue(secretHash, forHTTPHeaderField: "api-secret")
++        request.httpBody = body
++        return request
++    }
++
++    private static func encode(_ json: Any) -> Data? {
++        guard JSONSerialization.isValidJSONObject(json) else { return nil }
++        return try? JSONSerialization.data(withJSONObject: json)
++    }
++
++    /// Returns nil on success, or a short description of what went wrong.
++    private func perform(_ request: URLRequest) async -> String? {
++        do {
++            let (_, response) = try await Self.session.data(for: request)
++            guard let http = response as? HTTPURLResponse else { return "No response" }
++            return (200..<300).contains(http.statusCode) || http.statusCode == 404 ? nil : "HTTP \(http.statusCode)"
++        } catch {
++            return error.localizedDescription
++        }
++    }
++
++    private func record(_ error: String?, _ what: String) {
++        GlucoseMirror.lastResult.value = (Date(), error)
++        if let error = error {
++            log.error("Mirror %{public}@ failed: %{public}@", what, error)
++        }
++    }
++
++    /// Runs the given steps one after another in the background. Never blocks the caller.
++    private func run(_ what: String, _ steps: [URLRequest]) {
++        guard !steps.isEmpty else { return }
++        Task.detached(priority: .utility) { [self] in
++            var firstError: String?
++            for step in steps {
++                if let error = await self.perform(step), firstError == nil {
++                    firstError = error
++                }
++            }
++            self.record(firstError, what)
++        }
++    }
++
++    // MARK: Public operations (all fire-and-forget)
++
++    public func post(_ path: String, _ documents: [[String: Any]]) {
++        guard !documents.isEmpty, let body = Self.encode(documents), let req = request("POST", path, body: body) else { return }
++        run("POST \(path)", [req])
++    }
++
++    /// POSTs treatments, giving each the id the main Nightscout returned (when the counts line up).
++    public func postTreatments(_ documents: [[String: Any]], ids: [String]) {
++        var docs = documents
++        if ids.count == docs.count {
++            for index in docs.indices where docs[index]["_id"] == nil && ids[index] != "NA" {
++                docs[index]["_id"] = ids[index]
++            }
++        }
++        post("/api/v1/treatments", docs)
++    }
++
++    public func putTreatments(_ documents: [[String: Any]]) {
++        let steps = documents.compactMap { doc in Self.encode(doc).flatMap { request("PUT", "/api/v1/treatments", body: $0) } }
++        run("PUT treatments", steps)
++    }
++
++    public func deleteTreatments(ids: [String], thenPost documents: [[String: Any]] = []) {
++        var steps = ids.filter { $0 != "NA" }.compactMap { id -> URLRequest? in
++            guard let escaped = id.addingPercentEncoding(withAllowedCharacters: .alphanumerics.union(CharacterSet(charactersIn: "-"))) else { return nil }
++            return request("DELETE", "/api/v1/treatments/\(escaped)", body: nil)
++        }
++        if !documents.isEmpty, let body = Self.encode(documents), let req = request("POST", "/api/v1/treatments", body: body) {
++            steps.append(req)
++        }
++        run("treatments", steps)
++    }
++
++    /// Checks the address and secret. Returns nil when they work.
++    public func verify() async -> String? {
++        guard let req = request("GET", "/api/v1/experiments/test", body: nil) else { return "That address doesn't look right" }
++        do {
++            let (_, response) = try await Self.session.data(for: req)
++            switch (response as? HTTPURLResponse)?.statusCode {
++            case 200: return nil
++            case 401: return "Wrong API secret"
++            case let code?: return "The server answered with error \(code)"
++            case nil: return "No response"
++            }
++        } catch {
++            return error.localizedDescription
++        }
++    }
++}
++
++extension NightscoutService {
++
++    private static let mirrorStore = Locked<GlucoseMirror?>(nil)
++
++    /// The current mirror, or nil when it's turned off.
++    public var glucoseMirror: GlucoseMirror? { NightscoutService.mirrorStore.value }
++
++    public func setGlucoseMirror(_ config: GlucoseMirrorConfig?) {
++        NightscoutService.mirrorStore.value = config.map { GlucoseMirror(config: $0) }
++        GlucoseMirror.lastResult.value = nil
++        try? KeychainManager().setGlucoseMirrorCredentials(config)
++    }
++
++    func restoreGlucoseMirror() {
++        if let config = try? KeychainManager().getGlucoseMirrorCredentials() {
++            NightscoutService.mirrorStore.value = GlucoseMirror(config: config)
++        }
++    }
++}
++
++extension KeychainManager {
++    func setGlucoseMirrorCredentials(_ config: GlucoseMirrorConfig?) throws {
++        let credentials = config.map { InternetCredentials(username: GlucoseMirrorAccount, password: $0.apiSecret, url: $0.siteURL) }
++        try replaceInternetCredentials(credentials, forAccount: GlucoseMirrorAccount)
++    }
++
++    func getGlucoseMirrorCredentials() throws -> GlucoseMirrorConfig {
++        let credentials = try getInternetCredentials(account: GlucoseMirrorAccount)
++        return GlucoseMirrorConfig(siteURL: credentials.url, apiSecret: credentials.password)
++    }
++}
++
++fileprivate let GlucoseMirrorAccount = "GlucoseMirrorAPI"
+diff --git a/NightscoutService/NightscoutServiceKitUI/ViewControllers/ServiceUICoordinator.swift b/NightscoutService/NightscoutServiceKitUI/ViewControllers/ServiceUICoordinator.swift
+index 291ff4e..0f580eb 100644
+--- a/NightscoutService/NightscoutServiceKitUI/ViewControllers/ServiceUICoordinator.swift
++++ b/NightscoutService/NightscoutServiceKitUI/ViewControllers/ServiceUICoordinator.swift
+@@ -89,7 +89,7 @@ class ServiceUICoordinator: UINavigationController, ServiceOnboarding, Completio
+         case .status:
+             let viewModel = ServiceStatusViewModel(delegate: service!)
+             viewModel.didLogout = completeLogout
+-            let view = ServiceStatusView(viewModel: viewModel, otpViewModel: OTPViewModel(otpManager: service!.otpManager))
++            let view = ServiceStatusView(viewModel: viewModel, otpViewModel: OTPViewModel(otpManager: service!.otpManager), mirrorViewModel: GlucoseMirrorViewModel(service: service!))
+             let hostedView = hostingController(rootView: view)
+             return hostedView
+         }
+diff --git a/NightscoutService/NightscoutServiceKitUI/Views/ServiceStatusView.swift b/NightscoutService/NightscoutServiceKitUI/Views/ServiceStatusView.swift
+index 4ecbdde..87b6a6d 100644
+--- a/NightscoutService/NightscoutServiceKitUI/Views/ServiceStatusView.swift
++++ b/NightscoutService/NightscoutServiceKitUI/Views/ServiceStatusView.swift
+@@ -15,6 +15,7 @@ struct ServiceStatusView: View, HorizontalSizeClassOverride {
+ 
+     @ObservedObject var viewModel: ServiceStatusViewModel
+     @ObservedObject var otpViewModel: OTPViewModel
++    @ObservedObject var mirrorViewModel: GlucoseMirrorViewModel
+     @State private var selectedItem: String?
+     var body: some View {
+         VStack {
+@@ -52,6 +53,18 @@ struct ServiceStatusView: View, HorizontalSizeClassOverride {
+                     }
+                 }.foregroundColor(Color.primary)
+                 .padding()
++                Divider()
++                NavigationLink(destination: GlucoseMirrorView(viewModel: mirrorViewModel), tag: "glucose-mirror", selection: $selectedItem) {
++                    HStack {
++                        Text("Also send to Glucose")
++                        Spacer()
++                        Text(mirrorViewModel.summary)
++                            .foregroundColor(.secondary)
++                        Image(systemName: "chevron.right")
++                            .font(.caption)
++                    }
++                }.foregroundColor(Color.primary)
++                .padding()
+             }
+             .background(Color(UIColor.secondarySystemBackground))
+             .cornerRadius(10)
+@@ -73,3 +86,112 @@ struct ServiceStatusView: View, HorizontalSizeClassOverride {
+         }
+     }
+ }
++
++
++// MARK: - Glucose mirror settings (local patch)
++
++final class GlucoseMirrorViewModel: ObservableObject {
++    let service: NightscoutService
++
++    @Published var url: String
++    @Published var apiSecret: String
++    @Published var isVerifying = false
++    @Published var message: String?
++    @Published private(set) var isOn: Bool
++
++    init(service: NightscoutService) {
++        self.service = service
++        let config = service.glucoseMirror?.config
++        self.url = config?.siteURL.absoluteString ?? ""
++        self.apiSecret = config?.apiSecret ?? ""
++        self.isOn = config != nil
++    }
++
++    var summary: String {
++        isOn ? (service.glucoseMirror?.config.siteURL.host ?? "On") : "Off"
++    }
++
++    var lastUploadText: String? {
++        guard isOn, let last = GlucoseMirror.lastResult.value else { return nil }
++        let formatter = RelativeDateTimeFormatter()
++        let when = formatter.localizedString(for: last.date, relativeTo: Date())
++        if let error = last.error {
++            return "Last copy failed \(when): \(error)"
++        }
++        return "Last copy sent \(when)"
++    }
++
++    func save() {
++        var text = url.trimmingCharacters(in: .whitespacesAndNewlines)
++        if !text.isEmpty, !text.contains("://") { text = "https://" + text }
++        guard let siteURL = URL(string: text), siteURL.scheme == "https" || siteURL.scheme == "http", siteURL.host != nil else {
++            message = "That address doesn't look right"
++            return
++        }
++        let secret = apiSecret.trimmingCharacters(in: .whitespacesAndNewlines)
++        guard !secret.isEmpty else {
++            message = "Enter the API secret"
++            return
++        }
++        let config = GlucoseMirrorConfig(siteURL: siteURL, apiSecret: secret)
++        isVerifying = true
++        message = nil
++        Task { @MainActor in
++            let error = await GlucoseMirror(config: config).verify()
++            self.isVerifying = false
++            if let error = error {
++                self.message = error
++            } else {
++                self.service.setGlucoseMirror(config)
++                self.url = siteURL.absoluteString
++                self.isOn = true
++                self.message = "Connected. New data will be copied there."
++            }
++        }
++    }
++
++    func turnOff() {
++        service.setGlucoseMirror(nil)
++        isOn = false
++        message = "Turned off. Nothing is sent to Glucose."
++    }
++}
++
++struct GlucoseMirrorView: View {
++    @ObservedObject var viewModel: GlucoseMirrorViewModel
++
++    var body: some View {
++        Form {
++            Section(footer: Text("Loop keeps using Nightscout exactly as before. A copy of everything is also sent to this address. If it is down, nothing in Loop changes.")) {
++                TextField("Site URL", text: $viewModel.url)
++                    .keyboardType(.URL)
++                    .textContentType(.URL)
++                    .autocapitalization(.none)
++                    .disableAutocorrection(true)
++                SecureField("API Secret", text: $viewModel.apiSecret)
++            }
++            Section {
++                Button(action: viewModel.save) {
++                    HStack {
++                        Text(viewModel.isOn ? "Save and test again" : "Save and test")
++                        if viewModel.isVerifying {
++                            Spacer()
++                            ProgressView()
++                        }
++                    }
++                }
++                .disabled(viewModel.isVerifying)
++                if viewModel.isOn {
++                    Button("Turn off", role: .destructive, action: viewModel.turnOff)
++                }
++            }
++            if let message = viewModel.message {
++                Section { Text(message) }
++            }
++            if let last = viewModel.lastUploadText {
++                Section { Text(last).foregroundColor(.secondary) }
++            }
++        }
++        .navigationBarTitle("Glucose", displayMode: .inline)
++    }
++}
