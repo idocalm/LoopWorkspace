@@ -1,0 +1,416 @@
+diff --git a/NightscoutService/NightscoutServiceKit/NightscoutService.swift b/NightscoutService/NightscoutServiceKit/NightscoutService.swift
+index 4626630..7d964bc 100644
+--- a/NightscoutService/NightscoutServiceKit/NightscoutService.swift
++++ b/NightscoutService/NightscoutServiceKit/NightscoutService.swift
+@@ -22,7 +22,7 @@ public final class NightscoutService: Service {
+ 
+     public static let pluginIdentifier = "NightscoutService"
+ 
+-    public static let localizedTitle = LocalizedString("Nightscout", comment: "The title of the Nightscout service")
++    public static let localizedTitle = "Glucose"
+     
+     public let objectIdCacheKeepTime = TimeInterval(24 * 60 * 60)
+ 
+@@ -30,9 +30,10 @@ public final class NightscoutService: Service {
+     
+     public weak var stateDelegate: StatefulPluggableDelegate?
+ 
+-    public var siteURL: URL?
++    // Changing either one drops the cached client, so uploads never keep going to an old server.
++    public var siteURL: URL? { didSet { lockedUploader.value = nil } }
+ 
+-    public var apiSecret: String?
++    public var apiSecret: String? { didSet { lockedUploader.value = nil } }
+     
+     public var isOnboarded: Bool
+ 
+@@ -49,16 +50,27 @@ public final class NightscoutService: Service {
+     }
+     private let lockedObjectIdCache: Locked<ObjectIdCache>
+ 
+-    private var _uploader: NightscoutClient?
++    private let lockedUploader = Locked<NightscoutClient?>(nil)
++    private let uploaderLock = NSLock()
+ 
++    /// nil only when there is no server to send to. Uploads must then report a failure, never success:
++    /// success moves Loop's upload queue forward and the data would never be sent.
+     private var uploader: NightscoutClient? {
+-        if _uploader == nil {
+-            guard let siteURL = siteURL, let apiSecret = apiSecret else {
+-                return nil
+-            }
+-            _uploader = NightscoutClient(siteURL: siteURL, apiSecret: apiSecret)
++        uploaderLock.lock()
++        defer { uploaderLock.unlock() }
++
++        if let client = lockedUploader.value {
++            return client
++        }
++        if !hasConfiguration, isOnboarded {
++            restoreCredentials()    // The keychain can be locked when Loop starts after a phone restart
++        }
++        guard hasConfiguration, let siteURL = siteURL, let apiSecret = apiSecret else {
++            return nil
+         }
+-        return _uploader
++        let client = NightscoutClient(siteURL: siteURL, apiSecret: apiSecret)
++        lockedUploader.value = client
++        return client
+     }
+     
+     private let commandSourceV1: RemoteCommandSourceV1
+@@ -138,6 +150,9 @@ public final class NightscoutService: Service {
+     }
+ 
+     public func restoreCredentials() {
++        if adoptGlucoseMirror() {
++            return
++        }
+         if let credentials = try? KeychainManager().getNightscoutCredentials() {
+             self.siteURL = credentials.siteURL
+             self.apiSecret = credentials.apiSecret
+@@ -148,15 +163,49 @@ public final class NightscoutService: Service {
+         siteURL = nil
+         apiSecret = nil
+         try? KeychainManager().setNightscoutCredentials()
++        try? KeychainManager().deleteGlucoseMirrorCredentials()
++    }
++
++    /// Earlier builds sent everything to Nightscout and only a copy to Glucose, so Glucose stopped when
++    /// Nightscout did. Here the saved Glucose address becomes the only server. Loop's upload queue belongs
++    /// to this service and is not touched, so everything still waiting in it goes to Glucose.
++    private func adoptGlucoseMirror() -> Bool {
++        let keychain = KeychainManager()
++        guard let glucose = try? keychain.getGlucoseMirrorCredentials() else {
++            return false
++        }
++        siteURL = glucose.url
++        apiSecret = glucose.password
++        do {
++            try keychain.setNightscoutCredentials(siteURL: glucose.url, apiSecret: glucose.password)
++            try keychain.deleteGlucoseMirrorCredentials()    // Only after the line above worked
++            log.default("Glucose is now the only server")
++        } catch {
++            log.error("Could not save the Glucose server, will retry at next start: %{public}@", String(describing: error))
++        }
++        return true
++    }
++
++    /// Checks a new address and secret, and switches to them only if they work. The upload queue is kept.
++    public func changeServer(siteURL: URL, apiSecret: String, completion: @escaping (Error?) -> Void) {
++        NightscoutClient(siteURL: siteURL, apiSecret: apiSecret).checkAuth { error in
++            DispatchQueue.main.async {
++                if error == nil {
++                    self.siteURL = siteURL
++                    self.apiSecret = apiSecret
++                    self.completeUpdate()
++                }
++                completion(error)
++            }
++        }
+     }
+-    
+ }
+ 
+ extension NightscoutService: RemoteDataService {
+ 
+     public func uploadTemporaryOverrideData(updated: [LoopKit.TemporaryScheduleOverride], deleted: [LoopKit.TemporaryScheduleOverride], completion: @escaping (Result<Bool, Error>) -> Void) {
+         guard let uploader = uploader else {
+-            completion(.success(true))
++            completion(.failure(NightscoutServiceError.missingCredentials))
+             return
+         }
+ 
+@@ -195,8 +244,8 @@ extension NightscoutService: RemoteDataService {
+     public var carbDataLimit: Int? { return 1000 }
+ 
+     public func uploadCarbData(created: [SyncCarbObject], updated: [SyncCarbObject], deleted: [SyncCarbObject], completion: @escaping (Result<Bool, Error>) -> Void) {
+-        guard hasConfiguration, let uploader = uploader else {
+-            completion(.success(true))
++        guard let uploader = uploader else {
++            completion(.failure(NightscoutServiceError.missingCredentials))
+             return
+         }
+         
+@@ -238,8 +287,8 @@ extension NightscoutService: RemoteDataService {
+     public var doseDataLimit: Int? { return 1000 }
+ 
+     public func uploadDoseData(created: [DoseEntry], deleted: [DoseEntry], completion: @escaping (_ result: Result<Bool, Error>) -> Void) {
+-        guard hasConfiguration, let uploader = uploader else {
+-            completion(.success(true))
++        guard let uploader = uploader else {
++            completion(.failure(NightscoutServiceError.missingCredentials))
+             return
+         }
+ 
+@@ -274,8 +323,8 @@ extension NightscoutService: RemoteDataService {
+     public var dosingDecisionDataLimit: Int? { return 50 }  // Each can be up to 20K bytes of serialized JSON, target ~1M or less
+ 
+     public func uploadDosingDecisionData(_ stored: [StoredDosingDecision], completion: @escaping (Result<Bool, Error>) -> Void) {
+-        guard hasConfiguration, let uploader = uploader else {
+-            completion(.success(true))
++        guard let uploader = uploader else {
++            completion(.failure(NightscoutServiceError.missingCredentials))
+             return
+         }
+ 
+@@ -315,8 +364,8 @@ extension NightscoutService: RemoteDataService {
+     public var glucoseDataLimit: Int? { return 1000 }
+ 
+     public func uploadGlucoseData(_ stored: [StoredGlucoseSample], completion: @escaping (Result<Bool, Error>) -> Void) {
+-        guard hasConfiguration, let uploader = uploader else {
+-            completion(.success(true))
++        guard let uploader = uploader else {
++            completion(.failure(NightscoutServiceError.missingCredentials))
+             return
+         }
+ 
+@@ -327,8 +376,8 @@ extension NightscoutService: RemoteDataService {
+ 
+     public func uploadPumpEventData(_ stored: [PersistedPumpEvent], completion: @escaping (Result<Bool, Error>) -> Void) {
+ 
+-        guard hasConfiguration, let uploader = uploader else {
+-            completion(.success(true))
++        guard let uploader = uploader else {
++            completion(.failure(NightscoutServiceError.missingCredentials))
+             return
+         }
+ 
+@@ -352,15 +401,13 @@ extension NightscoutService: RemoteDataService {
+                 completion(.success(true))
+             }
+         }
+-
+-        completion(.success(false))
+     }
+ 
+     public var settingsDataLimit: Int? { return 400 }  // Each can be up to 2.5K bytes of serialized JSON, target ~1M or less
+ 
+     public func uploadSettingsData(_ stored: [StoredSettings], completion: @escaping (Result<Bool, Error>) -> Void) {
+-        guard hasConfiguration, let uploader = uploader else {
+-            completion(.success(true))
++        guard let uploader = uploader else {
++            completion(.failure(NightscoutServiceError.missingCredentials))
+             return
+         }
+ 
+@@ -389,8 +436,8 @@ extension NightscoutService: RemoteDataService {
+     }
+ 
+     public func uploadCgmEventData(_ stored: [LoopKit.PersistedCgmEvent], completion: @escaping (Result<Bool, Error>) -> Void) {
+-        guard hasConfiguration, let uploader = uploader else {
+-            completion(.success(true))
++        guard let uploader = uploader else {
++            completion(.failure(NightscoutServiceError.missingCredentials))
+             return
+         }
+ 
+@@ -540,6 +587,15 @@ extension KeychainManager {
+         return (siteURL: credentials.url, apiSecret: credentials.password)
+     }
+ 
++    // Written by earlier builds as "Also send to Glucose"
++    func getGlucoseMirrorCredentials() throws -> InternetCredentials {
++        try getInternetCredentials(account: GlucoseMirrorAccount)
++    }
++
++    func deleteGlucoseMirrorCredentials() throws {
++        try replaceInternetCredentials(nil, forAccount: GlucoseMirrorAccount)
++    }
+ }
+ 
+ fileprivate let NightscoutAPIAccount = "NightscoutAPI"
++fileprivate let GlucoseMirrorAccount = "GlucoseMirrorAPI"
+diff --git a/NightscoutService/NightscoutServiceKitUI/Models/ServiceStatusViewModel.swift b/NightscoutService/NightscoutServiceKitUI/Models/ServiceStatusViewModel.swift
+index 3d54080..bc44580 100644
+--- a/NightscoutService/NightscoutServiceKitUI/Models/ServiceStatusViewModel.swift
++++ b/NightscoutService/NightscoutServiceKitUI/Models/ServiceStatusViewModel.swift
+@@ -47,7 +47,11 @@ class ServiceStatusViewModel: ObservableObject {
+ 
+     init(delegate: ServiceStatusViewModelDelegate) {
+         self.delegate = delegate
+-        
++        refresh()
++    }
++
++    func refresh() {
++        status = .checking
+         delegate.verifyConfiguration { (error) in
+             DispatchQueue.main.async {
+                 if let error = error {
+diff --git a/NightscoutService/NightscoutServiceKitUI/ViewControllers/ServiceUICoordinator.swift b/NightscoutService/NightscoutServiceKitUI/ViewControllers/ServiceUICoordinator.swift
+index 291ff4e..57feba8 100644
+--- a/NightscoutService/NightscoutServiceKitUI/ViewControllers/ServiceUICoordinator.swift
++++ b/NightscoutService/NightscoutServiceKitUI/ViewControllers/ServiceUICoordinator.swift
+@@ -89,7 +89,7 @@ class ServiceUICoordinator: UINavigationController, ServiceOnboarding, Completio
+         case .status:
+             let viewModel = ServiceStatusViewModel(delegate: service!)
+             viewModel.didLogout = completeLogout
+-            let view = ServiceStatusView(viewModel: viewModel, otpViewModel: OTPViewModel(otpManager: service!.otpManager))
++            let view = ServiceStatusView(viewModel: viewModel, otpViewModel: OTPViewModel(otpManager: service!.otpManager), serverViewModel: ChangeServerViewModel(service: service!, didChange: viewModel.refresh))
+             let hostedView = hostingController(rootView: view)
+             return hostedView
+         }
+diff --git a/NightscoutService/NightscoutServiceKitUI/Views/CredentialsView.swift b/NightscoutService/NightscoutServiceKitUI/Views/CredentialsView.swift
+index 8932401..77ee2e5 100644
+--- a/NightscoutService/NightscoutServiceKitUI/Views/CredentialsView.swift
++++ b/NightscoutService/NightscoutServiceKitUI/Views/CredentialsView.swift
+@@ -21,7 +21,7 @@ struct CredentialsView: View, HorizontalSizeClassOverride {
+     
+     var body: some View {
+         VStack {
+-            Text(LocalizedString("Nightscout Login", comment: "Title on Nightscout CredentialsView"))
++            Text("Glucose Login")
+                 .font(.largeTitle)
+                 .fontWeight(.semibold)
+             Image(frameworkImage: "nightscout", decorative: true)
+diff --git a/NightscoutService/NightscoutServiceKitUI/Views/ServiceStatusView.swift b/NightscoutService/NightscoutServiceKitUI/Views/ServiceStatusView.swift
+index 4ecbdde..6780c67 100644
+--- a/NightscoutService/NightscoutServiceKitUI/Views/ServiceStatusView.swift
++++ b/NightscoutService/NightscoutServiceKitUI/Views/ServiceStatusView.swift
+@@ -15,10 +15,11 @@ struct ServiceStatusView: View, HorizontalSizeClassOverride {
+ 
+     @ObservedObject var viewModel: ServiceStatusViewModel
+     @ObservedObject var otpViewModel: OTPViewModel
++    @ObservedObject var serverViewModel: ChangeServerViewModel
+     @State private var selectedItem: String?
+     var body: some View {
+         VStack {
+-            Text("Nightscout")
++            Text("Glucose")
+                 .font(.largeTitle)
+                 .fontWeight(.semibold)
+             Image(frameworkImage: "nightscout", decorative: true)
+@@ -52,6 +53,16 @@ struct ServiceStatusView: View, HorizontalSizeClassOverride {
+                     }
+                 }.foregroundColor(Color.primary)
+                 .padding()
++                Divider()
++                NavigationLink(destination: ChangeServerView(viewModel: serverViewModel), tag: "change-server", selection: $selectedItem) {
++                    HStack {
++                        Text("Change server")
++                        Spacer()
++                        Image(systemName: "chevron.right")
++                            .font(.caption)
++                    }
++                }.foregroundColor(Color.primary)
++                .padding()
+             }
+             .background(Color(UIColor.secondarySystemBackground))
+             .cornerRadius(10)
+@@ -73,3 +84,81 @@ struct ServiceStatusView: View, HorizontalSizeClassOverride {
+         }
+     }
+ }
++
++// MARK: - Change the server without logging out (local patch)
++
++final class ChangeServerViewModel: ObservableObject {
++    private let service: NightscoutService
++    private let didChange: () -> Void
++
++    @Published var url: String
++    @Published var apiSecret: String
++    @Published var isVerifying = false
++    @Published var message: String?
++
++    init(service: NightscoutService, didChange: @escaping () -> Void) {
++        self.service = service
++        self.didChange = didChange
++        self.url = service.siteURL?.absoluteString ?? ""
++        self.apiSecret = service.apiSecret ?? ""
++    }
++
++    func save() {
++        var text = url.trimmingCharacters(in: .whitespacesAndNewlines)
++        if !text.isEmpty, !text.contains("://") { text = "https://" + text }
++        guard let siteURL = URL(string: text), siteURL.scheme == "https" || siteURL.scheme == "http", siteURL.host != nil else {
++            message = "That address doesn't look right"
++            return
++        }
++        let secret = apiSecret.trimmingCharacters(in: .whitespacesAndNewlines)
++        guard !secret.isEmpty else {
++            message = "Enter the API secret"
++            return
++        }
++        isVerifying = true
++        message = nil
++        service.changeServer(siteURL: siteURL, apiSecret: secret) { error in
++            self.isVerifying = false
++            if let error = error {
++                self.message = "Not changed: \(error.localizedDescription)"
++            } else {
++                self.url = siteURL.absoluteString
++                self.message = "Connected. Loop now sends everything here."
++                self.didChange()
++            }
++        }
++    }
++}
++
++struct ChangeServerView: View {
++    @ObservedObject var viewModel: ChangeServerViewModel
++
++    var body: some View {
++        Form {
++            Section(footer: Text("Data that is still waiting to be sent is kept and goes to this server.")) {
++                TextField("Site URL", text: $viewModel.url)
++                    .keyboardType(.URL)
++                    .textContentType(.URL)
++                    .autocapitalization(.none)
++                    .disableAutocorrection(true)
++                SecureField("API Secret", text: $viewModel.apiSecret)
++            }
++            Section {
++                Button(action: viewModel.save) {
++                    HStack {
++                        Text("Save and test")
++                        if viewModel.isVerifying {
++                            Spacer()
++                            ProgressView()
++                        }
++                    }
++                }
++                .disabled(viewModel.isVerifying)
++            }
++            if let message = viewModel.message {
++                Section { Text(message) }
++            }
++        }
++        .navigationBarTitle("Change server", displayMode: .inline)
++    }
++}
+diff --git a/Loop/Loop/Managers/RemoteDataServicesManager.swift b/Loop/Loop/Managers/RemoteDataServicesManager.swift
+index bf21376..c4223e2 100644
+--- a/Loop/Loop/Managers/RemoteDataServicesManager.swift
++++ b/Loop/Loop/Managers/RemoteDataServicesManager.swift
+@@ -61,6 +61,11 @@ final class RemoteDataServicesManager {
+         lock.withLock {
+             unlockedRemoteDataServices.append(remoteDataService)
+         }
++        // Failed uploads are forgotten when the app closes. Treat every type as unsent, so the first upload
++        // after a start also sends whatever is still waiting (carbs would otherwise wait for the next entry).
++        RemoteDataType.allCases.forEach {
++            uploadFailed(UploadTaskKey(serviceIdentifier: remoteDataService.pluginIdentifier, remoteDataType: $0))
++        }
+     }
+ 
+     func removeService(_ remoteDataService: RemoteDataService) {
+@@ -551,7 +556,7 @@ extension RemoteDataServicesManager {
+     private func uploadCgmEventData(to remoteDataService: RemoteDataService) {
+         uploadGroup.enter()
+ 
+-        let key = UploadTaskKey(serviceIdentifier: remoteDataService.pluginIdentifier, remoteDataType: .pumpEvent)
++        let key = UploadTaskKey(serviceIdentifier: remoteDataService.pluginIdentifier, remoteDataType: .cgmEvent)
+ 
+         dispatchQueue(for: remoteDataService, withRemoteDataType: .cgmEvent).async {
+             let semaphore = DispatchSemaphore(value: 0)
+@@ -583,7 +588,7 @@ extension RemoteDataServicesManager {
+             self.uploadGroup.leave()
+ 
+             if continueUpload {
+-                self.uploadPumpEventData(to: remoteDataService)
++                self.uploadCgmEventData(to: remoteDataService)
+             }
+         }
+     }
